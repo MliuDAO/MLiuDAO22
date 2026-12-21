@@ -1,114 +1,158 @@
-import streamlit as st
+"""
+沪深300 ETF 实时监控面板
+数据源：新浪财经实时行情接口
+运行：streamlit run sse_scraper.py
+"""
 import pandas as pd
 import requests
+import streamlit as st
 
-# --- 1. 配置区域 ---
-# 这里是你截图里想要监控的ETF代码列表
-TARGET_ETF_LIST = [
-    "510320",
-    "510380",
-    "510370",
-    "510360",
-    "510350",
-    "510330",
-    "510310",
-    "510300",
+# ---------------- 配置 ----------------
+DEFAULT_ETF_CODES = [
+    "510320", "510380", "510370", "510360",
+    "510350", "510330", "510310", "510300",
 ]
 
-# --- 2. 页面配置 ---
-st.set_page_config(page_title="沪深300 ETF 重点监控", layout="centered")
-st.title("🎯 沪深300 ETF ")
+SINA_API = "https://hq.sinajs.cn/list="
+HEADERS = {
+    "Referer": "https://finance.sina.com.cn",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+    ),
+}
+CACHE_TTL = 30  # 秒：避免频繁请求被接口限流
 
-# --- 3. 核心数据获取函数 (使用新浪财经接口) ---
-def get_target_etf_data(codes):
-    """
-    直接从新浪财经接口获取指定代码的实时数据
-    """
-    # 拼接代码字符串，例如：sh510300,sz159919
-    # ETF通常以 51 开头是上海(sh)，15 开头是深圳(sz)
-    code_params = ""
-    for code in codes:
-        if code.startswith("51"):
-            code_params += f"sh{code},"
-        else:
-            code_params += f"sz{code},"
 
-    # 新浪财经实时行情接口
-    url = f"https://hq.sinajs.cn/list={code_params}"
+def to_symbol(code: str) -> str:
+    """6 位 ETF 代码补全为新浪格式：51 开头沪市(sh)，其余深市(sz)。"""
+    code = code.strip()
+    if not code.isdigit() or len(code) != 6:
+        raise ValueError(f"无效的 ETF 代码：{code}")
+    return ("sh" if code.startswith("51") else "sz") + code
 
-    headers = {
-        "Referer": "https://finance.sina.com.cn",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
+
+def safe_float(value: str, default: float = 0.0) -> float:
+    """接口偶尔返回空串，转 float 前做保护。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def fetch_quotes(codes: tuple) -> pd.DataFrame | None:
+    """抓取行情并返回规范化 DataFrame；失败返回 None。"""
+    symbols = [to_symbol(c) for c in codes]
+    url = SINA_API + ",".join(symbols)
 
     try:
-        response = requests.get(url, headers=headers, timeout=10)
-        response.encoding = 'gbk'  # 新浪接口返回的是GBK编码
-
-        data_list = []
-
-        # 解析返回的文本数据
-        lines = response.text.split(';')
-        for line in lines:
-            if not line.strip():
-                continue
-
-            # 每一行数据格式如：var hq_str_sh510300="名称,开盘,昨收,当前,最高,最低,日期,时间,...";
-            if "=" in line:
-                parts = line.split('="')
-                if len(parts) < 2:
-                    continue
-
-                code_raw = parts[0].split('_')[-1] # 获取 sh510300
-                data_str = parts[1].replace('";', '').split(',')
-
-                if len(data_str) > 3:
-                    name = data_str[0]
-                    current_price = data_str[3]
-                    open_price = data_str[1]
-                    yesterday_close = data_str[2]
-                    high = data_str[4]
-                    low = data_str[5]
-                    date = data_str[30]
-                    time = data_str[31]
-
-                    # 计算涨跌幅
-                    try:
-                        change_pct = (float(current_price) - float(yesterday_close)) / float(yesterday_close) * 100
-                    except:
-                        change_pct = 0
-
-                    data_list.append({
-                        "代码": code_raw.upper(),
-                        "名称": name,
-                        "当前价": current_price,
-                        "涨跌幅(%)": f"{change_pct:.2f}",
-                        "今开": open_price,
-                        "昨收": yesterday_close,
-                        "最高": high,
-                        "最低": low,
-                        "时间": f"{date} {time}"
-                    })
-
-        if not data_list:
-            st.warning("接口返回了数据，但解析失败。可能是接口暂时不可用。")
-            return None
-
-        return pd.DataFrame(data_list)
-
-    except Exception as e:
-        st.error(f"发生网络错误：{e}")
+        resp = requests.get(url, headers=HEADERS, timeout=10)
+        resp.encoding = "gbk"  # 新浪接口返回 GBK 编码
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        st.error(f"请求行情接口失败：{exc}")
         return None
 
-# --- 4. 主程序界面 ---
-if st.button("开始抓取最新数据"):
-    with st.spinner('正在连接新浪行情中心...'):
-        df = get_target_etf_data(TARGET_ETF_LIST)
+    rows = []
+    for line in resp.text.split(";"):
+        if '="' not in line:
+            continue
+        head, payload = line.split('="', 1)
+        code = head.rsplit("_", 1)[-1].upper()
+        fields = payload.rstrip('";\n ').split(",")
 
-        if df is not None and not df.empty:
-            st.success("数据抓取成功！")
-            # 重新排列列的顺序，让界面更好看
-            df = df[["代码", "名称", "当前价", "涨跌幅(%)", "今开", "昨收", "最高", "最低", "时间"]]
-            st.dataframe(df, use_container_width=True)
-        else:
-            st.warning("未获取到有效数据。请稍后再试，或者检查网络连接。")
+        # 关键修复：接口字段可能不足 32 个，必须先校验再取索引，否则原代码会崩溃
+        if len(fields) < 32:
+            continue
+
+        prev_close = safe_float(fields[2])
+        current = safe_float(fields[3])
+        change_pct = (current - prev_close) / prev_close * 100 if prev_close else 0.0
+
+        rows.append({
+            "代码": code,
+            "名称": fields[0],
+            "当前价": round(current, 3),
+            "涨跌幅(%)": round(change_pct, 2),
+            "今开": round(safe_float(fields[1]), 3),
+            "昨收": round(prev_close, 3),
+            "最高": round(safe_float(fields[4]), 3),
+            "最低": round(safe_float(fields[5]), 3),
+            "更新时间": f"{fields[30]} {fields[31]}",
+        })
+
+    if not rows:
+        st.warning("接口已响应，但未解析出有效数据，请稍后重试。")
+        return None
+
+    return pd.DataFrame(rows)
+
+
+def highlight_change(col):
+    """中国市场习惯：涨红跌绿。"""
+    if col.name == "涨跌幅(%)":
+        return [
+            "color: #c0392b; font-weight: 600" if v > 0
+            else "color: #27ae60; font-weight: 600" if v < 0
+            else ""
+            for v in col
+        ]
+    return [""] * len(col)
+
+
+def render_quotes(codes: tuple) -> None:
+    """渲染行情表格与概览指标。"""
+    df = fetch_quotes(codes)
+    if df is None or df.empty:
+        st.info("点击左侧「立即刷新数据」重试，或检查网络连接。")
+        return
+
+    up = int((df["涨跌幅(%)"] > 0).sum())
+    down = int((df["涨跌幅(%)"] < 0).sum())
+    flat = len(df) - up - down
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("监控数量", f"{len(df)} 只")
+    c2.metric("上涨", f"{up} 只")
+    c3.metric("下跌", f"{down} 只")
+    c4.metric("平盘", f"{flat} 只")
+
+    st.caption(f"数据更新时间：{df['更新时间'].iloc[0]}")
+    st.dataframe(
+        df.style.apply(highlight_change, axis=0),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+@st.fragment(run_every="30s")
+def render_live(codes: tuple) -> None:
+    """自动刷新模式：每 30 秒重跑本片段。"""
+    render_quotes(codes)
+
+
+# ---------------- 界面 ----------------
+st.set_page_config(page_title="沪深300 ETF 实时监控", page_icon="📈", layout="wide")
+st.title("📈 沪深300 ETF 实时监控")
+
+with st.sidebar:
+    st.header("监控设置")
+    raw = st.text_input(
+        "ETF 代码（英文逗号分隔）",
+        value=", ".join(DEFAULT_ETF_CODES),
+        help="51 开头按沪市处理，其余按深市处理",
+    )
+    codes = tuple(c.strip() for c in raw.split(",") if c.strip())
+    auto_refresh = st.toggle("每 30 秒自动刷新", value=False)
+    if st.button("立即刷新数据"):
+        st.cache_data.clear()
+
+if not codes:
+    st.warning("请至少填写一个 ETF 代码。")
+    st.stop()
+
+if auto_refresh:
+    render_live(codes)
+else:
+    render_quotes(codes)
